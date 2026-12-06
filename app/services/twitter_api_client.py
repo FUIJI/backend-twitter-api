@@ -1,177 +1,140 @@
-import httpx
-from typing import List, Dict, Any, Optional
-from datetime import datetime
 import logging
+import time
+from datetime import datetime
+from typing import Any
+
+import httpx
 
 logger = logging.getLogger(__name__)
 
 
+class XAPIError(Exception):
+    """The X API returned an error or could not be reached."""
+
+
+class XRateLimited(XAPIError):
+    def __init__(self, retry_after: int | None):
+        super().__init__("X API rate limit reached")
+        self.retry_after = retry_after
+
+
+class UserNotFoundError(Exception):
+    def __init__(self, username: str):
+        super().__init__(f"User @{username} not found")
+        self.username = username
+
+
 class TwitterAPIClient:
-    BASE_URL = "https://api.twitter.com/2"
+    """Calls the X API v2 over plain HTTP and maps its payload to this service's shape."""
 
-    def __init__(self, bearer_token: str):
+    def __init__(
+        self,
+        bearer_token: str,
+        base_url: str = "https://api.x.com/2",
+        timeout: float = 10.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ):
         if not bearer_token:
-            raise ValueError("Twitter Bearer Token is required")
+            raise ValueError("TWITTER_BEARER_TOKEN is not set")
 
-        self.bearer_token = bearer_token
         self.client = httpx.AsyncClient(
-            headers={
-                "Authorization": f"Bearer {bearer_token}",
-                "Content-Type": "application/json",
-            },
-            timeout=30.0,
+            base_url=base_url,
+            headers={"Authorization": f"Bearer {bearer_token}"},
+            timeout=timeout,
+            transport=transport,
         )
 
     async def search_tweets_by_hashtag(
-        self, hashtag: str, max_results: int = 30
-    ) -> List[Dict[str, Any]]:
-        max_results = max(10, min(max_results, 100))
-        
-        # Clean hashtag
-        clean_hashtag = hashtag.lstrip("#")
-
-        # Build query parameters
+        self, hashtag: str, max_results: int
+    ) -> list[dict[str, Any]]:
+        """Recent tweets with the hashtag, retweets excluded. X accepts 10-100 results."""
         params = {
-            "query": f"#{clean_hashtag} -is:retweet",
+            "query": f"#{hashtag} -is:retweet",
             "max_results": max_results,
             "tweet.fields": "created_at,public_metrics,entities,author_id,text",
             "expansions": "author_id",
             "user.fields": "name,username,id",
         }
+        data = await self._get("/tweets/search/recent", params)
+        return self._transform_response(data)
 
-        logger.info(f"Searching tweets for hashtag: #{clean_hashtag}")
+    async def get_user_tweets(self, username: str, max_results: int) -> list[dict[str, Any]]:
+        """A user's recent tweets, without retweets or replies. X accepts 5-100 results."""
+        user_data = await self._get(
+            f"/users/by/username/{username}", {"user.fields": "id,name,username"}
+        )
+        # X answers 200 with an "errors" list, and no "data", for an unknown user.
+        if "data" not in user_data:
+            raise UserNotFoundError(username)
+        user = user_data["data"]
 
+        params = {
+            "max_results": max_results,
+            "tweet.fields": "created_at,public_metrics,entities,text",
+            "exclude": "retweets,replies",
+        }
+        tweets_data = await self._get(f"/users/{user['id']}/tweets", params)
+
+        for tweet in tweets_data.get("data", []):
+            tweet["author_id"] = user["id"]
+        tweets_data.setdefault("includes", {})["users"] = [user]
+        return self._transform_response(tweets_data)
+
+    async def _get(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
         try:
-            response = await self.client.get(
-                f"{self.BASE_URL}/tweets/search/recent", params=params
-            )
-            response.raise_for_status()
-            data = response.json()
+            response = await self.client.get(path, params=params)
+        except httpx.HTTPError as e:
+            logger.warning("X API unreachable on %s: %r", path, e)
+            raise XAPIError("X API could not be reached") from e
 
-            return self._transform_response(data)
-
-        except httpx.HTTPStatusError as e:
-            logger.error(f"Twitter API error: {e.response.status_code} - {e.response.text}")
-            raise
-        except Exception as e:
-            logger.error(f"Error searching tweets: {str(e)}")
-            raise
-
-    async def get_user_tweets(
-        self, username: str, max_results: int = 30
-    ) -> List[Dict[str, Any]]:
-        max_results = max(5, min(max_results, 100))
-        
-        # Clean username
-        clean_username = username.lstrip("@")
-
-        logger.info(f"Getting tweets for user: @{clean_username}")
-
+        if response.status_code == 429:
+            raise XRateLimited(self._seconds_until_reset(response))
+        if response.is_error:
+            logger.warning("X API %s on %s: %s", response.status_code, path, response.text[:300])
+            raise XAPIError(f"X API returned {response.status_code}")
         try:
-            # Step 1: Get user ID from username
-            user_response = await self.client.get(
-                f"{self.BASE_URL}/users/by/username/{clean_username}",
-                params={"user.fields": "id,name,username"},
-            )
-            user_response.raise_for_status()
-            user_data = user_response.json()
+            return response.json()
+        except ValueError as e:
+            raise XAPIError("X API returned a response that is not JSON") from e
 
-            if "data" not in user_data:
-                raise ValueError(f"User @{clean_username} not found")
+    @staticmethod
+    def _seconds_until_reset(response: httpx.Response) -> int | None:
+        reset = response.headers.get("x-rate-limit-reset", "")
+        return max(int(reset) - int(time.time()), 0) if reset.isdigit() else None
 
-            user_id = user_data["data"]["id"]
+    def _transform_response(self, api_response: dict[str, Any]) -> list[dict[str, Any]]:
+        users = {user["id"]: user for user in api_response.get("includes", {}).get("users", [])}
 
-            # Step 2: Get user's tweets
-            params = {
-                "max_results": max_results,
-                "tweet.fields": "created_at,public_metrics,entities,text",
-                "exclude": "retweets,replies",
-            }
-
-            tweets_response = await self.client.get(
-                f"{self.BASE_URL}/users/{user_id}/tweets", params=params
-            )
-            tweets_response.raise_for_status()
-            tweets_data = tweets_response.json()
-
-            # Add user info to response for transformation
-            if "includes" not in tweets_data:
-                tweets_data["includes"] = {}
-            tweets_data["includes"]["users"] = [user_data["data"]]
-
-            # Add author_id to each tweet
-            if "data" in tweets_data:
-                for tweet in tweets_data["data"]:
-                    tweet["author_id"] = user_id
-
-            return self._transform_response(tweets_data)
-
-        except httpx.HTTPStatusError as e:
-            logger.error(f"Twitter API error: {e.response.status_code} - {e.response.text}")
-            raise
-        except Exception as e:
-            logger.error(f"Error getting user tweets: {str(e)}")
-            raise
-
-    def _transform_response(self, api_response: Dict[str, Any]) -> List[Dict[str, Any]]:
         tweets = []
-
-        data = api_response.get("data", [])
-        if not data:
-            return tweets
-
-        includes = api_response.get("includes", {})
-        users = {user["id"]: user for user in includes.get("users", [])}
-
-        for tweet in data:
+        for tweet in api_response.get("data", []):
             author = users.get(tweet.get("author_id"), {})
-
-            # Extract hashtags from entities
-            hashtags = []
-            entities = tweet.get("entities", {})
-            if "hashtags" in entities:
-                hashtags = [f"#{tag['tag']}" for tag in entities["hashtags"]]
-
-            # Get public metrics
             metrics = tweet.get("public_metrics", {})
-
-            # Format date
-            created_at = tweet.get("created_at", "")
-            formatted_date = self._format_date(created_at)
-
-            transformed = {
-                "account": {
-                    "fullname": author.get("name", "Unknown"),
-                    "href": f"/{author.get('username', '')}",
-                    "id": int(author.get("id", 0)),
-                },
-                "date": formatted_date,
-                "hashtags": hashtags,
-                "likes": metrics.get("like_count", 0),
-                "replies": metrics.get("reply_count", 0),
-                "retweets": metrics.get("retweet_count", 0),
-                "text": tweet.get("text", ""),
-            }
-            tweets.append(transformed)
-
+            hashtags = tweet.get("entities", {}).get("hashtags", [])
+            tweets.append(
+                {
+                    "account": {
+                        "fullname": author.get("name", "Unknown"),
+                        "href": f"/{author.get('username', '')}",
+                        "id": int(author.get("id", 0)),
+                    },
+                    "date": self._format_date(tweet.get("created_at", "")),
+                    "hashtags": [f"#{tag['tag']}" for tag in hashtags],
+                    "likes": metrics.get("like_count", 0),
+                    "replies": metrics.get("reply_count", 0),
+                    "retweets": metrics.get("retweet_count", 0),
+                    "text": tweet.get("text", ""),
+                }
+            )
         return tweets
 
-    def _format_date(self, iso_date: str) -> str:
-        if not iso_date:
-            return ""
-
+    @staticmethod
+    def _format_date(iso_date: str) -> str:
+        """`2018-03-07T12:57:00.000Z` -> `12:57 PM - 07 Mar 2018`."""
         try:
             dt = datetime.fromisoformat(iso_date.replace("Z", "+00:00"))
-            return dt.strftime("%I:%M %p - %d %b %Y")
-        except Exception as e:
-            logger.warning(f"Error formatting date {iso_date}: {e}")
+        except ValueError:
             return iso_date
+        return dt.strftime("%I:%M %p - %d %b %Y")
 
     async def close(self) -> None:
         await self.client.aclose()
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
-        await self.close()

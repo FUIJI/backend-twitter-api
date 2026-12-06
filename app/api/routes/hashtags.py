@@ -1,33 +1,20 @@
-from fastapi import APIRouter, Query, HTTPException
-from typing import List
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Path, Query
+
+from app.api.deps import get_twitter_service
 from app.models.models import Tweet
-from app.services.twitter_service import twitter_service
+from app.services.twitter_service import TwitterService
 
 router = APIRouter()
 
 
-@router.get("/{hashtag}", response_model=List[Tweet])
+@router.get("/{hashtag}", response_model=list[Tweet])
 async def get_tweets_by_hashtag(
-    hashtag: str,
-    limit: int = Query(default=30, ge=10, le=100, description="Number of tweets to retrieve")
+    # Word characters only (any script), so the value cannot change the search query.
+    hashtag: Annotated[str, Path(pattern=r"^#?\w{1,100}$", examples=["python"])],
+    service: Annotated[TwitterService, Depends(get_twitter_service)],
+    limit: Annotated[int, Query(ge=10, le=100, description="Number of tweets (10-100)")] = 30,
 ):
-    """
-    Get tweets by hashtag.
-    
-    - **hashtag**: The hashtag to search for (without #) e.g., python
-    - **limit**: Maximum number of tweets to retrieve (10-100, default: 30)
-    """
-    try:
-        # Remove # if user included it
-        clean_hashtag = hashtag.lstrip('#')
-        
-        tweets = await twitter_service.get_tweets_by_hashtag(clean_hashtag, limit)
-        
-        if not tweets:
-            raise HTTPException(status_code=404, detail=f"No tweets found for #{clean_hashtag}")
-        
-        return tweets
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error retrieving tweets: {str(e)}")
+    """Recent tweets with the hashtag (without `#`), retweets excluded."""
+    return await service.get_tweets_by_hashtag(hashtag, limit)
