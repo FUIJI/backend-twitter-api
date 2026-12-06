@@ -1,111 +1,82 @@
-# Backend Service
+# backend-twitter-api
 
-A backend service built with **FastAPI** that retrieves public tweet data from **X (Twitter) API v2**.  
-The project is intentionally kept simple, focusing on correctness, clarity, and maintainability without over-engineering.
+[![CI](https://github.com/FUIJI/backend-twitter-api/actions/workflows/ci.yml/badge.svg)](https://github.com/FUIJI/backend-twitter-api/actions/workflows/ci.yml)
 
----
+A small FastAPI service that returns recent tweets for a hashtag or a user from the X API v2,
+in one flat JSON shape. It started as a time-boxed backend take-home exercise and is kept small
+on purpose: two endpoints, no database, no SDK.
 
-## Features
+## API
 
-- Retrieve recent tweets by hashtag
-- Retrieve recent tweets from a specific user
-- Clean and normalized JSON response format
-- Direct HTTP integration with X API (no official or third-party SDKs)
+| Endpoint | Returns |
+|---|---|
+| `GET /hashtags/{hashtag}?limit=30` | Recent tweets with the hashtag, retweets excluded. `limit` 10–100 |
+| `GET /users/{username}?limit=10` | A user's recent tweets, retweets and replies excluded. `limit` 5–100 |
+| `GET /health` | `{"status": "ok"}` |
 
----
+Each tweet:
 
-## System Overview
-
-```text
-Client
-  ↓
-FastAPI REST API
-  ↓
-TwitterAPIClient (httpx)
-  ↓
-X (Twitter) API v2
+```json
+{
+  "account": {"fullname": "Raymond Hettinger", "href": "/raymondh", "id": 42},
+  "date": "12:57 PM - 07 Mar 2018",
+  "hashtags": ["#python"],
+  "likes": 169,
+  "replies": 13,
+  "retweets": 27,
+  "text": "Learning #python"
+}
 ```
 
-The API layer handles request validation and HTTP responses
+| Status | When |
+|---|---|
+| 200 | Tweets found, or `[]` when there are none |
+| 404 | The user does not exist |
+| 422 | Invalid hashtag, username or `limit`; X is not called |
+| 429 | X's rate limit was hit; `Retry-After` says how long until it resets |
+| 502 | X returned an error or could not be reached |
 
-The service layer communicates directly with X API using HTTP requests
-
-External API responses are transformed into a simplified format
-
-Tweets are fetched in real time and are not stored persistently
-
-
-## Quick Start
+## Design
 
 ```text
-Prerequisites
-Python 3.11+
-Docker & Docker Compose
+routes      validate input
+  ↓
+service     strip # and @, build the response models
+  ↓
+client      httpx calls to the X API v2, map its payload to ours,
+            raise UserNotFoundError / XRateLimited / XAPIError
 ```
 
-## Run with Docker
+The exception handlers in `app/main.py` are the one place that turns those errors into
+404 / 429 / 502, so the client knows nothing about this service's HTTP answers.
+
+- **One HTTP client for the app's lifetime.** It is created and closed in FastAPI's lifespan
+  and reaches the routes through `Depends`, so tests swap in a fake without any token.
+- **Input is checked before it reaches X.** A hashtag may only hold word characters (any
+  script, Thai included), so it cannot change the search query; usernames follow X's rule of
+  1–15 letters, digits or underscores.
+- **Upstream errors keep their meaning.** An unknown user is a 404 and X's rate limit is a 429
+  with `Retry-After`, instead of a generic 500.
+- **No SDK.** Two GET endpoints don't need one; `httpx` keeps the calls visible and easy to test.
+
+## Run
 
 ```bash
-# Clone repository
-git clone <repository-url>
-cd backend-twitter-api
-
-# Set environment variables
-cp .env.example .env
-# Add your TWITTER_BEARER_TOKEN to the .env file
-
-# Build and run
+cp .env.example .env        # set TWITTER_BEARER_TOKEN
 docker compose up -d --build
-
-# API Documentation (Swagger UI):
-http://localhost:8000/docs
 ```
 
-## API Endpoints
+API docs: http://localhost:8000/docs. The token's X API plan must allow recent search and user
+timelines. Without a token the app stops at startup with a clear error.
 
-### hashtag
+## Test
 
 ```bash
-GET /hashtags/{hashtag}
-
-limit (optional, default: 30, max: 100)
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements-dev.txt
+ruff check . && ruff format --check . && pytest -q
 ```
 
-### users
-
-```bash
-GET /users/{username}
-
-limit (optional, default: 10, max: 100)
-```
-
-## Testing
-Testing focuses on API behavior and core business logic.
-External X (Twitter) API calls are mocked to ensure tests are fast, deterministic, and not affected by rate limits.
-
-```bash
-# Create virtual environment
-python -m venv .venv
-.venv\scripts\activate
-pip install -r requirements.txt
-
-# Run tests
-pytest tests/ -v
-```
-
-## Environment Variables
-
-```text
-TWITTER_BEARER_TOKEN : X API Bearer Token (OAuth 2.0 App-only authentication)
-For security reasons, the bearer token is not included in this repository.
-```
-
-## References
-
-X API v2 Documentation: https://docs.x.com/x-api
-
-FastAPI Documentation: https://fastapi.tiangolo.com/
-
-## Note:  
-The Twitter API client is not directly unit-tested to avoid brittle tests that mock external HTTP behavior.  
-Service-layer tests cover all business logic and interactions with the client.
+Tests never call X: the client runs against `httpx.MockTransport`, the routes against a fake
+service, and one test starts the real lifespan to check the wiring. CI runs the same checks on
+pull requests and on pushes to `main`.
