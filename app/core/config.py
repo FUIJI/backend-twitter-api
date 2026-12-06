@@ -1,46 +1,16 @@
-import logging
-
-from pydantic_settings import BaseSettings
-from functools import lru_cache
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    # Application
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
     APP_NAME: str = "Twitter API Backend"
-    APP_VERSION: str = "1.0.0"
-    ENVIRONMENT: str = "development"
-    DEBUG: bool = False
-
-    # Server
-    PORT: int = 8000
-
-    # Twitter API
-    TWITTER_BEARER_TOKEN: str = ""
-
-    # Rate Limiting
-    RATE_LIMIT_REQUESTS: int = 100
-    RATE_LIMIT_PERIOD: int = 60
-
-    # Logging
+    APP_VERSION: str = "1.1.0"
     LOG_LEVEL: str = "INFO"
 
-    class Config:
-        env_file = ".env"
-        case_sensitive = True
-        extra = "ignore"  # Ignore extra fields from .env file
+    TWITTER_BEARER_TOKEN: str = ""
+    X_API_BASE_URL: str = "https://api.x.com/2"
+    X_API_TIMEOUT: float = 10.0
 
 
-# Cached settings instance
-@lru_cache()
-def get_settings() -> Settings:
-    return Settings()
-
-
-# Global settings instance
-settings = get_settings()
-
-# Configure logging
-logging.basicConfig(
-    level=getattr(logging, settings.LOG_LEVEL),
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-)
+settings = Settings()
